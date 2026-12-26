@@ -217,8 +217,9 @@ TLS cannot be used directly over datagram transports for the following four reas
 
 4. Datagram transport protocols are susceptible to abusive behavior
    effecting denial-of-service (DoS) attacks against nonparticipants.  DTLS adds a
-   return-routability check and DTLS 1.3 uses the TLS 1.3 HelloRetryRequest message
-   (see {{dos}} for details).
+   return-routability check. For this check, DTLS 1.3 uses the TLS 1.3
+   HelloRetryRequest message or, with clients that indicate support for it,
+   the HelloVerifyRequest message (see {{dos}} for details).
 
 ##  Packet Loss
 
@@ -250,11 +251,14 @@ to retransmit the ClientHello. When the server receives the retransmission,
 it knows to retransmit its HelloRetryRequest or ServerHello.
 
 The server also maintains a retransmission timer for messages it
-sends (other than HelloRetryRequest) and retransmits when that timer expires. Not
-applying retransmissions to the HelloRetryRequest avoids the need to
+sends (other than HelloRetryRequest and HelloVerifyRequest) and retransmits
+when that timer expires. Not
+applying retransmissions to the HelloRetryRequest and the HelloVerifyRequest
+avoids the need to
 create state on the server.  The HelloRetryRequest is designed to be
 small enough that it will not itself be fragmented, thus avoiding
-concerns about interleaving multiple HelloRetryRequests.
+concerns about interleaving multiple HelloRetryRequests. The same
+applies to the HelloVerifyRequest ({{hvr}}).
 
 For more detail on timeouts and retransmission,
 see {{timeout-retransmissions}}.
@@ -1025,11 +1029,15 @@ receiving the cookie uses the same extension to place
 the cookie subsequently into a ClientHello message.
 DTLS 1.2, on the other hand, used a separate message, namely the HelloVerifyRequest,
 to pass a cookie to the client and did not utilize the extension mechanism.
-For backwards compatibility reasons, the cookie field in the ClientHello
-is present in DTLS 1.3 but is ignored by a DTLS 1.3-compliant server
-implementation.
+The cookie field of the DTLS 1.2 ClientHello is present in DTLS 1.3
+as legacy_cookie. It is empty in the exchange described here.
 
-The exchange is shown in {{dtls-cookie-exchange}}. Note that
+{{hvr}} defines a second cookie exchange, which uses the
+HelloVerifyRequest message and the legacy_cookie field. In this document,
+the term "cookie exchange" without qualification refers to either of the
+two exchanges.
+
+The exchange with a HelloRetryRequest is shown in {{dtls-cookie-exchange}}. Note that
 the figure focuses on the cookie exchange; all other extensions
 are omitted.
 
@@ -1130,6 +1138,306 @@ still offer the "connection_id" extension {{RFC9146}} unless
 there is an application profile to the contrary. This permits
 a server which wants to receive a CID to negotiate one.
 
+### Address Validation with HelloVerifyRequest {#hvr}
+
+The cookie exchange with a HelloRetryRequest keeps the server stateless
+only if the initial ClientHello fits into a single datagram. The initial
+ClientHello is part of the handshake transcript, so a stateless server
+has to store its hash in the cookie, and to compute that hash the server
+needs the complete message. If the initial ClientHello is fragmented, for
+example because it carries a large key share, the server has to buffer
+fragments that come from an address it has not yet validated.
+
+This section defines a cookie exchange that does not have this
+limitation. The server sends the cookie in a HelloVerifyRequest message,
+and the client returns it in the legacy_cookie field of a new ClientHello.
+As in DTLS 1.2, neither the HelloVerifyRequest nor the ClientHello that
+triggered it is part of the handshake transcript. The server can
+therefore send the HelloVerifyRequest after it has received only the
+first fragment of the ClientHello, and it keeps no state until the
+cookie has come back.
+
+The exchange only validates the client's address and does not change any
+handshake parameter. A client indicates that it supports the exchange
+with the "hello_verify" extension ({{hello-verify-ext}}).
+
+The following two figures illustrate the exchange. In
+{{dtls-hvr-exchange}}, the ClientHello contains a key share that the
+server can use. Once the address is validated, the server continues with
+the ServerHello. In {{dtls-hvr-hrr-exchange}}, the ClientHello does not
+contain a key share that the server can use. After the address is
+validated, the server sends a HelloRetryRequest (Section 4.1.4 of
+{{!TLS13}}), and the client responds with another ClientHello that
+contains the requested key share.
+
+In both figures, "+ legacy_cookie" indicates that the legacy_cookie field
+of the ClientHello carries the cookie. Extensions that are not relevant
+to the exchange are omitted.
+
+~~~
+      Client                                   Server
+      ------                                   ------
+      ClientHello           ------>
+       + hello_verify
+
+                            <----- HelloVerifyRequest
+                                    + hello_verify
+
+      ClientHello           ------>                     ^
+       + hello_verify                                   |
+       + legacy_cookie                                  | Transcript
+                                                        |
+      [Rest of handshake]                               v
+~~~
+{: #dtls-hvr-exchange title="DTLS Exchange with HelloVerifyRequest"}
+
+~~~
+      Client                                   Server
+      ------                                   ------
+      ClientHello           ------>
+       + hello_verify
+
+                            <----- HelloVerifyRequest
+                                    + hello_verify
+
+      ClientHello           ------>                     ^
+       + hello_verify                                   |
+       + legacy_cookie                                  |
+                                                        |
+                            <----- HelloRetryRequest    |
+                                    + key_share         | Transcript
+                                                        |
+      ClientHello           ------>                     |
+       + hello_verify                                   |
+       + legacy_cookie                                  |
+       + key_share                                      |
+                                                        |
+      [Rest of handshake]                               v
+~~~
+{: #dtls-hvr-hrr-exchange title="DTLS Exchange with HelloVerifyRequest Followed by a HelloRetryRequest"}
+
+#### The "hello_verify" Extension {#hello-verify-ext}
+
+The "hello_verify" extension indicates that the client accepts a
+HelloVerifyRequest as part of a DTLS 1.3 handshake and responds to it
+as described in {{hvr-client}}.
+
+~~~
+    enum {
+        hello_verify(TBD), (65535)
+    } ExtensionType;
+~~~
+
+The extension_data field of this extension is empty.
+
+Clients MUST support the exchange defined in this section. A client
+MUST include the "hello_verify" extension in a ClientHello that it sends
+in more than one fragment, and it SHOULD include the extension in every
+other ClientHello.
+
+The extension is not needed for a ClientHello that fits into a single
+datagram, because the cookie exchange with a HelloRetryRequest is
+sufficient for it. A client does not always know whether its ClientHello
+fits when it first sends it, because it may not know the PMTU yet. If the
+datagram turns out to be too large for the path, the client fragments
+the ClientHello when it retransmits it ({{pmtu-issues}}). It cannot add
+the extension at that point, because a handshake message cannot be
+changed when it is retransmitted
+({{handshake-message-fragmentation-and-reassembly}}). A client that has
+omitted the extension and would have to fragment its ClientHello can
+only abandon the handshake and start a new one. This is why the
+extension SHOULD also be included in a ClientHello that is first sent
+in a single datagram.
+
+The following rules apply to a client that includes the extension:
+
+- The client MUST offer DTLS 1.3 in the "supported_versions" extension.
+
+- The extension MUST be the first extension in the extensions field of the
+  ClientHello. A server can then find it at a fixed position and does not
+  have to parse an extension list that may be cut off at the end of the
+  first fragment.
+
+- If the ClientHello is fragmented, the fragment with fragment_offset 0
+  (the "first fragment" in the remainder of this section) MUST contain
+  the ClientHello up to and including the "hello_verify" extension.
+
+- The extension MUST be included, as the first extension, in every
+  ClientHello of the handshake. This includes a ClientHello sent in
+  response to a HelloVerifyRequest or a HelloRetryRequest.
+
+The "hello_verify" extension is only sent in the ClientHello and in the
+HelloVerifyRequest. Servers MUST NOT send it in any other message.
+
+#### The HelloVerifyRequest Message {#hvr-message}
+
+The HelloVerifyRequest message of DTLS 1.2 {{RFC6347}} is extended with
+an extensions field.
+
+~~~
+%%% Handshake Protocol
+    struct {
+        ProtocolVersion legacy_version = { 254,253 }; // DTLSv1.2
+        opaque cookie<1..2^8-1>;
+        Extension extensions<4..2^16-1>;
+    } HelloVerifyRequest;
+~~~
+
+legacy_version:
+: This field MUST be set to {254, 253}, which was the version number
+  for DTLS 1.2. The client MUST ignore it.
+
+cookie:
+: The value that the client returns in the legacy_cookie field of its next
+  ClientHello. It MUST NOT be empty. {{hvr-cookie}} describes
+  how a server can construct it.
+
+extensions:
+: This field MUST contain the "hello_verify" extension with an empty
+  extension_data field and MUST NOT contain any other extension. The
+  HelloVerifyRequest of DTLS 1.2 ends after the cookie field. The presence of
+  the extensions field with the "hello_verify" extension therefore tells the
+  client that the server is negotiating DTLS 1.3.
+{:br }
+
+#### Server Behavior {#hvr-server}
+
+A server decides for each handshake whether it requires the client's
+address to be validated before it commits state, for example depending
+on its current load.
+
+A server MUST NOT send the HelloVerifyRequest defined in {{hvr-message}}
+unless the ClientHello, or
+its first fragment, contains "hello_verify" as the first extension and has
+an empty legacy_cookie field.
+
+A server that supports the exchange processes a ClientHello, or the first
+fragment of a ClientHello, in which "hello_verify" is the first extension
+as follows:
+
+- If the legacy_cookie field is empty and the server requires address
+  validation, the server responds with a HelloVerifyRequest and discards
+  the ClientHello or fragment. It MUST NOT retain any state.
+
+- If the legacy_cookie field is empty and the server does not require address
+  validation, the server continues with the handshake as if the extension
+  were absent. If the ClientHello is fragmented, the server buffers the
+  fragments and reassembles them.
+
+- If the legacy_cookie field is not empty, the server MUST verify the cookie.
+  If the cookie is invalid, the server MUST terminate the handshake with an
+  "illegal_parameter" alert and MUST NOT retain any state. If the cookie is
+  valid, the client's address is validated. The server creates state
+  for the handshake and, if the ClientHello is fragmented, buffers this and
+  all further fragments until the ClientHello is complete.
+
+The server sends the HelloVerifyRequest in a record with epoch 0 and with
+message_seq 0. The server MUST NOT fragment the HelloVerifyRequest and
+does not retransmit it. If the client retransmits its ClientHello, the
+server answers with a new HelloVerifyRequest.
+
+A fragment other than the first fragment does not carry the cookie. A
+server that has no state for the handshake cannot validate such a fragment.
+A server that requires address validation SHOULD discard it. Such a server
+MAY instead buffer a limited number of these fragments, provided that the
+total amount of state it holds for addresses that have not been validated
+is bounded.
+
+If a server that supports the exchange receives a complete ClientHello
+that contains the "hello_verify" extension in any position other than the
+first, it MUST abort the handshake with an "illegal_parameter" alert.
+
+The server's response to a ClientHello that carries a valid cookie, a
+ServerHello or a HelloRetryRequest, has message_seq 1.
+
+After a HelloVerifyRequest that contained the "hello_verify" extension, the
+server MUST negotiate DTLS 1.3. If the complete ClientHello does not offer
+DTLS 1.3 in the "supported_versions" extension, the server MUST abort the
+handshake with an "illegal_parameter" alert.
+
+If the server sends a HelloRetryRequest after the address has been
+validated, the HelloRetryRequest does not need a "cookie" extension for
+address validation. A server that has kept state for the handshake does
+not need to verify the legacy_cookie field of the ClientHello that the
+client sends in response.
+
+If a ClientHello with the "hello_verify" extension fits into a single
+datagram, the server can use either cookie exchange. The exchange with a
+HelloRetryRequest validates the address and, if needed, requests a
+different key share in the same round trip. A HelloVerifyRequest followed
+by a HelloRetryRequest takes two round trips.
+
+#### Client Behavior {#hvr-client}
+
+A client that receives a HelloVerifyRequest in response to a ClientHello
+with an empty legacy_cookie field processes it as follows:
+
+1. If the message ends after the cookie field, it is the HelloVerifyRequest
+   of DTLS 1.2. A client that also offered DTLS 1.2 continues as specified
+   in {{RFC6347}}. A client that did not offer a version of DTLS prior to 1.3
+   MUST abort the handshake with a "protocol_version" alert.
+
+2. If the extensions field contains an extension that the client did not
+   send in its ClientHello, the client MUST abort the handshake with an
+   "unsupported_extension" alert. This includes the case that the client
+   did not send the "hello_verify" extension.
+
+3. If the extensions field does not contain the "hello_verify" extension,
+   or contains any other extension, the client MUST abort the handshake
+   with an "illegal_parameter" alert.
+
+4. Otherwise, the client sends a new ClientHello. This ClientHello MUST
+   be identical to the previous one, including the random value and the
+   key shares, with the following exceptions: the legacy_cookie field
+   contains the cookie from the HelloVerifyRequest, and the binders of a
+   "pre_shared_key" extension, if present, are recomputed. The message
+   has message_seq 1.
+
+The client discards any transcript state when it sends the ClientHello
+with the cookie. This ClientHello is the first message of the handshake
+transcript, and for the purposes of {{!TLS13}} it is the initial ClientHello of
+the handshake.
+
+Clients MUST abort the handshake with an "unexpected_message" alert if they
+receive a HelloVerifyRequest in response to a ClientHello with a non-empty
+legacy_cookie field, or after they have received a HelloRetryRequest or
+a ServerHello. A duplicate of a HelloVerifyRequest that the client has
+already processed has message_seq 0 and is discarded according to the rules
+in {{dtls-handshake-message-format}}.
+
+If the client receives a HelloRetryRequest after the HelloVerifyRequest,
+the ClientHello it sends in response MUST contain the same legacy_cookie
+value as the previous ClientHello.
+
+The client retransmits its initial ClientHello as described in
+{{timeout-retransmissions}} until it receives a HelloVerifyRequest, a
+HelloRetryRequest, or a ServerHello. This also recovers from the loss of
+a HelloVerifyRequest, which the server does not retransmit.
+Clients SHOULD NOT send an ACK for a
+HelloVerifyRequest, because the server holds no state to which the ACK
+could apply. The server discards such an ACK, so it has no effect.
+The ClientHello that carries the cookie starts a new flight.
+
+If that ClientHello is fragmented and its first fragment is lost or arrives
+after other fragments, a server that keeps no state discards the other
+fragments, and the client has to retransmit them. Clients SHOULD therefore
+send the first fragment before the other fragments. Once the server has
+verified the cookie, it can acknowledge the fragments it has received
+({{ack-msg}}), and the client then retransmits only the missing ones.
+
+#### Cookie Construction {#hvr-cookie}
+
+The cookie in a HelloVerifyRequest has to meet the requirements for cookies
+in {{security-considerations}}. Unlike the cookie in a HelloRetryRequest,
+it does not have to contain the hash of a ClientHello, because the exchange
+is not part of the handshake transcript. It can therefore be short.
+
+The server MUST be able to verify the cookie from the source address of
+the datagram and the first fragment of the ClientHello alone. The client
+does not change the fields that precede the extensions when it adds the
+cookie ({{hvr-client}}). A server MAY therefore bind the cookie to these
+fields, such as the random value, in addition to the client's address.
+
 ##  DTLS Handshake Message Format
 
 DTLS uses the same Handshake messages as TLS 1.3. However,
@@ -1143,7 +1451,7 @@ message loss, reordering, and message fragmentation.
         hello_request_RESERVED(0),
         client_hello(1),
         server_hello(2),
-        hello_verify_request_RESERVED(3),
+        hello_verify_request(3),
         new_session_ticket(4),
         end_of_early_data(5),
         hello_retry_request_RESERVED(6),
@@ -1174,6 +1482,7 @@ message loss, reordering, and message fragmentation.
         select (msg_type) {
             case client_hello:          ClientHello;
             case server_hello:          ServerHello;
+            case hello_verify_request:  HelloVerifyRequest;
             case end_of_early_data:     EndOfEarlyData;
             case encrypted_extensions:  EncryptedExtensions;
             case certificate_request:   CertificateRequest;
@@ -1220,10 +1529,10 @@ message MUST be discarded.  If the sequence number is greater than
 next_receive_seq, the implementation SHOULD queue the message but MAY
 discard it.  (This is a simple space/bandwidth trade-off).
 
-In addition to the handshake messages that are deprecated by the TLS 1.3
-specification, DTLS 1.3 furthermore deprecates the HelloVerifyRequest message
-originally defined in DTLS 1.0. DTLS 1.3-compliant implementations MUST NOT
-use the HelloVerifyRequest to execute a return-routability check. A
+The HelloVerifyRequest message was originally defined in DTLS 1.0, and
+{{?RFC9147}} deprecated it for DTLS 1.3. This document uses the message
+again, in an extended format and only for the exchange described in {{hvr}}.
+{{hvr-server}} specifies when a server sends it in a DTLS 1.3 handshake. A
 dual-stack DTLS 1.2 / DTLS 1.3 client MUST, however, be prepared to
 interact with a DTLS 1.2 server.
 
@@ -1278,8 +1587,11 @@ field according to that session. Otherwise, it MUST be set as a zero-length vect
 (i.e., a zero-valued single byte length field).
 
 legacy_cookie:
-: A DTLS 1.3-only client MUST set the legacy_cookie field to zero length.
-If a DTLS 1.3 ClientHello is received with any other value in this field,
+: A DTLS 1.3-only client MUST set the legacy_cookie field to zero length
+unless it is responding to a HelloVerifyRequest as described in {{hvr}}.
+In that case, the field contains the cookie from the HelloVerifyRequest.
+If a DTLS 1.3 ClientHello that does not contain the "hello_verify" extension
+is received with a non-empty legacy_cookie field,
 the server MUST abort the handshake with an "illegal_parameter" alert.
 
 cipher_suites:
@@ -1363,6 +1675,7 @@ other peer. {{tab-flights}} contains a complete list of message combinations tha
 | Note | Client | Server | Handshake Messages |
 |-----+--------+--------+------------------ |
 |     |    x   |        | ClientHello |
+|     |        |    x   | HelloVerifyRequest |
 |     |        |    x   | HelloRetryRequest |
 |     |        |    x   | ServerHello, EncryptedExtensions, CertificateRequest, Certificate, CertificateVerify, Finished |
 | 1 |    x   |        | Certificate, CertificateVerify, Finished |
@@ -1861,8 +2174,8 @@ This version of DTLS assigns dedicated epoch values to messages in the
 protocol exchange to allow identification of the correct cipher state:
 
    * Epoch value (0) is used with unencrypted messages. There are
-     three unencrypted messages in DTLS, namely ClientHello, ServerHello,
-     and HelloRetryRequest.
+     four unencrypted messages in DTLS, namely ClientHello,
+     HelloVerifyRequest, ServerHello, and HelloRetryRequest.
    * Epoch value (1) is used for messages protected using keys derived
      from client_early_traffic_secret. Note that this epoch is skipped if
      the client does not offer early data.
@@ -1969,6 +2282,14 @@ the peer is negotiating DTLS 1.3. A server knows this after it has received
 and processed a complete ClientHello and selected DTLS 1.3. A client knows
 this after it has received and processed a ServerHello or HelloRetryRequest
 selecting DTLS 1.3.
+
+The exchange described in {{hvr}} adds one case for each side. A client
+also knows that the peer is negotiating DTLS 1.3 after it has received and
+processed a HelloVerifyRequest that contains the "hello_verify" extension.
+A server also knows it after it has verified the cookie in the first
+fragment of a ClientHello that contains the "hello_verify" extension. Such a
+server can acknowledge the fragments of that ClientHello before the
+ClientHello is complete.
 
 Until that point, ACK records received in epoch 0 MUST be ignored. This
 preserves compatibility with DTLS 1.2 endpoints, which do not define the
@@ -2099,7 +2420,8 @@ After DTLS 1.3 has been selected, it can still be useful to send an
 ACK which does not contain any record numbers. Such an ACK does not
 acknowledge any record; it only indicates that the sender is still live
 and can trigger faster retransmission. For example, after processing a
-HelloRetryRequest that selects DTLS 1.3 and sending a second ClientHello,
+HelloRetryRequest that selects DTLS 1.3, or a HelloVerifyRequest that
+contains the "hello_verify" extension, and sending a second ClientHello,
 a client might receive the protected EncryptedExtensions record from the
 server before receiving the ServerHello. Because the client cannot yet
 derive the handshake traffic keys, it cannot deprotect and therefore
@@ -2444,6 +2766,40 @@ is not as high-value as, e.g., a session-ticket-encryption key, rotating the
 cookie-generation key on a similar timescale would ensure that the
 key rotation functionality is exercised regularly and thus in working order.
 
+The cookie exchange with a HelloVerifyRequest ({{hvr}}) is not part of the
+handshake transcript. The following considerations apply to it:
+
+- The HelloVerifyRequest is not authenticated, and the handshake does not
+  confirm it later. An attacker that can inject a HelloVerifyRequest with
+  a cookie of its choice causes the client to send a ClientHello that the
+  server rejects, so the handshake fails. Such an attacker can achieve the
+  same with a forged HelloRetryRequest or a forged alert in epoch 0.
+
+- The ClientHello that carries the cookie is part of the transcript, and
+  all handshake parameters are taken from it. A modification of the
+  ClientHello that triggered the HelloVerifyRequest therefore does not
+  affect the negotiated parameters. It can only affect whether the server
+  sends a HelloVerifyRequest and, if the server binds the cookie to fields
+  of the ClientHello, whether the server accepts the cookie.
+
+- A HelloVerifyRequest with the "hello_verify" extension tells the client
+  that the server is negotiating DTLS 1.3 before the ServerHello confirms
+  it, and the client may send ACK records from then on ({{ack-msg}}). A
+  forged HelloVerifyRequest can therefore cause a client to send ACK
+  records to a DTLS 1.2 server. The same is true for a forged
+  HelloRetryRequest.
+
+- A HelloVerifyRequest is smaller than the first fragment of a ClientHello
+  that triggers it, provided that the cookie is short. The exchange then
+  cannot be used for amplification. Servers SHOULD NOT send a
+  HelloVerifyRequest that is larger than the datagram it responds to.
+
+- An attacker that observes a ClientHello with a valid cookie can replay
+  its first fragment from the same address and cause the server to create
+  state. This is also possible with the cookie in a HelloRetryRequest.
+  Limiting the lifetime of cookies limits the time during which such a
+  replay is accepted.
+
 The cookie exchange provides address validation during the handshake.
 DTLS with Connection IDs allows for endpoint addresses to change during the
 association; any such updated addresses are not covered by the cookie exchange
@@ -2528,7 +2884,9 @@ this section focuses on the most important changes only.
   * New handshake pattern, which leads to a shorter message exchange.
   * Only AEAD ciphers are supported. Additional data calculation has been simplified.
   * Removed support for weaker and older cryptographic algorithms.
-  * HelloRetryRequest of TLS 1.3 used instead of HelloVerifyRequest.
+  * HelloRetryRequest of TLS 1.3 used for the cookie exchange. The
+    HelloVerifyRequest is only used with clients that indicate support
+    for it with the "hello_verify" extension.
   * More flexible cipher suite negotiation.
   * New session resumption mechanism.
   * PSK authentication redefined.
@@ -2568,6 +2926,18 @@ IANA has allocated two values in the "TLS HandshakeType"
 registry, defined in {{!TLS13}}, for request_connection_id (9) and
 new_connection_id (10), as defined in this document.  The value for the
 "DTLS-OK" column is "Y".
+
+IANA is requested to allocate a value for the "hello_verify" extension,
+defined in {{hello-verify-ext}}, in the "TLS ExtensionType Values" registry.
+The value for the "TLS 1.3" column is "CH", the value for the "DTLS-Only"
+column is "Y", and the value for the "Recommended" column is "Y".
+The extension is also sent in the HelloVerifyRequest message, for which
+the "TLS 1.3" column has no abbreviation.
+
+IANA is requested to change the description of value 3 in the
+"TLS HandshakeType" registry from "hello_verify_request_RESERVED" to
+"hello_verify_request" and to add this document as a reference. The
+value for the "DTLS-OK" column remains "Y".
 
 IANA has added this RFC as a reference to the "TLS Cipher Suites" registry
 along with the following Note:
@@ -2738,6 +3108,10 @@ potential sources of issues, noted here.
 
 - Do you limit how much data you send to a peer before its address is
   validated?
+
+- If you require address validation, do you verify the cookie from the
+  first fragment of a fragmented ClientHello before you buffer any of its
+  fragments ({{hvr}})?
 
 - Do you verify that the explicit record length is contained within the
   datagram in which it is contained?
